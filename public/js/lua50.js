@@ -117,13 +117,139 @@ const KEYWORDS = new Set(
 const isName = s => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s) && !KEYWORDS.has(s);
 const text = s => String.fromCharCode(...s);
 
+// What an instruction reads and writes, and where it may go next, as Lua 5.0 runs it. Results a call leaves open are
+// taken as every register from the first; a write on only one way out is taken as none.
+function effects(f, code, pc) {
+  const i = code[pc],
+    o = op(i),
+    A = argA(i),
+    B = argB(i),
+    C = argC(i),
+    top = Math.max(f.stack, 1) - 1,
+    to = pc + 1 + argSBx(i);
+  const range = (a, b) => {
+    const out = [];
+    for (let r = a; r <= b; r++) out.push(r);
+    return out;
+  };
+  const rk = x => (x >= 250 ? [] : [x]);
+  const step = (uses, defs, next = [pc + 1]) => ({ uses, defs, next });
+  switch (o) {
+    case 0:
+    case 17:
+    case 18:
+      return step([B], [A]);
+    case 1:
+    case 4:
+    case 5:
+    case 10:
+      return step([], [A]);
+    case 2:
+      return step([], [A], [C ? pc + 2 : pc + 1]);
+    case 3:
+      return step([], range(A, B));
+    case 6:
+      return step([B, ...rk(C)], [A]);
+    case 7:
+    case 8:
+      return step([A], []);
+    case 9:
+      return step([A, ...rk(B), ...rk(C)], []);
+    case 11:
+      return step([B, ...rk(C)], [A, A + 1]);
+    case 12:
+    case 13:
+    case 14:
+    case 15:
+    case 16:
+      return step([...rk(B), ...rk(C)], [A]);
+    case 19:
+      return step(range(B, C), [A]);
+    case 20:
+      return step([], [], [to]);
+    case 21:
+    case 22:
+    case 23:
+      return step([...rk(B), ...rk(C)], [], [pc + 1, pc + 2]);
+    case 24:
+      return step([B], [], [pc + 1, pc + 2]);
+    case 25:
+      return step(B ? range(A, A + B - 1) : range(A, top), C ? range(A, A + C - 2) : []);
+    case 26:
+      return step(B ? range(A, A + B - 1) : range(A, top), []);
+    case 27:
+      return step(B ? range(A, A + B - 2) : range(A, top), [], []);
+    case 28:
+      return step([A, A + 1, A + 2], [], [pc + 1, to]);
+    case 29:
+      return step([A, A + 1, A + 2], range(A + 2, A + 2 + C), [pc + 1, pc + 2]);
+    case 30:
+      return step([A, A + 1, A + 2], [], [to]);
+    case 31:
+      return step(range(A, A + (argBx(i) & 31) + 1), []);
+    case 32:
+      return step(range(A, top), []);
+    case 34: {
+      const nups = f.p[argBx(i)].nups,
+        uses = [];
+      for (let u = 0; u < nups; u++) if (op(code[pc + 1 + u]) === 0) uses.push(argB(code[pc + 1 + u]));
+      return step(uses, [A], [pc + 1 + nups]);
+    }
+    default:
+      return step([], []);
+  }
+}
+
+// The registers each instruction's value may still be read from after it (liveness, to a fixed point).
+function liveAfter(f, code, pseudo) {
+  const n = code.length,
+    size = Math.max(f.stack, 1),
+    steps = [],
+    live = [];
+  for (let pc = 0; pc < n; pc++) {
+    steps.push(pseudo.has(pc) ? null : effects(f, code, pc));
+    live.push(new Uint8Array(size));
+  }
+  const liveIn = pc => {
+    const s = steps[pc],
+      set = new Uint8Array(size);
+    if (!s) return set;
+    set.set(live[pc]);
+    for (const r of s.defs) if (r < size) set[r] = 0;
+    for (const r of s.uses) if (r < size) set[r] = 1;
+    return set;
+  };
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (let pc = n - 1; pc >= 0; pc--) {
+      const s = steps[pc];
+      if (!s) continue;
+      for (const next of s.next) {
+        if (next < 0 || next >= n) continue;
+        const into = liveIn(next);
+        for (let r = 0; r < size; r++)
+          if (into[r] && !live[pc][r]) {
+            live[pc][r] = 1;
+            changed = true;
+          }
+      }
+    }
+  }
+  return { steps, live };
+}
+
+// A register a closure captures is a box, `{ value }`, as 5.0's upvalue is a cell: a closure keeps the box it was made
+// with, and OP_CLOSE gives the function a new one, so closures made in a loop each keep their own local. Each upvalue
+// of a function is a box it was handed when made; ups names them.
 function translate(f, depth, ups) {
-  const R = i => (i < SPILL ? `v${depth}_${i}` : `x${depth}[${i}]`);
+  const V = i => (i < SPILL ? `v${depth}_${i}` : `x${depth}[${i}]`);
+  const R = i => (boxed.has(i) ? `${V(i)}[1]` : V(i));
   const K = i => constant(f.k[i]);
   const code = f.code,
     n = code.length,
     targets = new Set(),
-    pseudo = new Set();
+    pseudo = new Set(),
+    boxed = new Set();
   for (let pc = 0; pc < n; pc++) {
     const i = code[pc],
       o = op(i);
@@ -132,17 +258,23 @@ function translate(f, depth, ups) {
     else if (o === 2 && argC(i)) targets.add(pc + 2);
     else if (o >= 21 && o <= 24) targets.add(pc + 2);
     else if (o === 29) targets.add(pc + 2);
-    else if (o === 34) for (let u = 0, m = f.p[argBx(i)].nups; u < m; u++) pseudo.add(pc + 1 + u);
+    else if (o === 34)
+      for (let u = 0, m = f.p[argBx(i)].nups; u < m; u++) {
+        pseudo.add(pc + 1 + u);
+        if (op(code[pc + 1 + u]) === 0) boxed.add(argB(code[pc + 1 + u]));
+      }
   }
+  const { steps, live } = liveAfter(f, code, pseudo);
   const L = pc => `l${pc}`;
   const lines = [];
   const params = [];
-  for (let i = 0; i < f.params; i++) params.push(R(i));
+  for (let i = 0; i < f.params; i++) params.push(V(i));
   if (f.vararg) params.push('...');
   const locals = [];
-  for (let i = f.params; i < Math.min(f.stack, SPILL); i++) locals.push(R(i));
+  for (let i = f.params; i < Math.min(f.stack, SPILL); i++) locals.push(V(i));
   for (let i = 0; i < locals.length; i += 150) lines.push('local ' + locals.slice(i, i + 150).join(', '));
   if (f.stack > SPILL) lines.push(`local x${depth} = {}`);
+  for (const r of [...boxed].sort((a, b) => a - b)) lines.push(r < f.params ? `${V(r)} = { ${V(r)} }` : `${V(r)} = {}`);
   if (f.vararg) lines.push(`${R(f.params)} = { n = select("#", ...), ... }`);
   const held = new Map();
   const flush = () => {
@@ -153,7 +285,27 @@ function translate(f, depth, ups) {
     flush();
     lines.push(line);
   };
+  // Whether a value loaded into a register at pc may be written straight into the instruction that reads it: only
+  // when that one instruction reads it, once, and nothing reads it after. A label or a branch on the way writes the
+  // register first; a value written over unread was never needed.
+  const foldable = (r, pc) => {
+    if (boxed.has(r)) return false;
+    for (let q = pc + 1; q < n; q++) {
+      if (targets.has(q)) return true;
+      if (pseudo.has(q)) continue;
+      const s = steps[q],
+        reads = s.uses.filter(x => x === r).length;
+      if (reads) return reads === 1 && (s.defs.includes(r) || !live[q][r]);
+      if (s.defs.includes(r) || s.next.length !== 1 || s.next[0] !== q + 1) return true;
+    }
+    return true;
+  };
+  let at = 0;
   const hold = (r, expr, kind) => {
+    if (!foldable(r, at)) {
+      emit(`${R(r)} = ${expr}`);
+      return;
+    }
     const old = held.get(r);
     if (old && old.kind === 'call') flush();
     if (kind === 'call' || (kind === 'name' && [...held.values()].some(e => e.kind === 'call'))) flush();
@@ -180,9 +332,10 @@ function translate(f, depth, ups) {
     const k = x >= 250 ? f.k[x - 250] : null;
     return k && k.s && isName(text(k.s)) ? `${obj}.${text(k.s)}` : `${obj}[${RK(x)}]`;
   };
+  // A call kept to one result stays one in a list's last place, where Lua would give all it returns.
   const regs = (a, b) => {
     const out = [];
-    for (let r = a; r <= b; r++) out.push(get(r));
+    for (let r = a; r <= b; r++) out.push(r === b && held.get(r)?.kind === 'call' ? `(${get(r)})` : get(r));
     return out;
   };
   const names = (a, b) => {
@@ -200,6 +353,7 @@ function translate(f, depth, ups) {
   };
   for (let pc = 0; pc < n; pc++) {
     if (pseudo.has(pc)) continue;
+    at = pc;
     if (targets.has(pc)) {
       if (open) throw new Error('jump into an open call at ' + pc);
       flush();
@@ -228,7 +382,7 @@ function translate(f, depth, ups) {
         for (let r = A; r <= B; r++) hold(r, 'nil', 'value');
         break;
       case 4:
-        emit(`${R(A)} = ${ups[B]}`);
+        emit(`${R(A)} = ${ups[B]}[1]`);
         break;
       case 5:
         hold(A, globalName(argBx(i)), 'name');
@@ -240,7 +394,7 @@ function translate(f, depth, ups) {
         emit(`${globalName(argBx(i))} = ${get(A)}`);
         break;
       case 8:
-        emit(`${ups[B]} = ${get(A)}`);
+        emit(`${ups[B]}[1] = ${get(A)}`);
         break;
       case 9: {
         const t = prefix(A),
@@ -312,13 +466,17 @@ function translate(f, depth, ups) {
         if (B === 1) emit('do return end');
         else emit(`do return ${B === 0 ? take(A, pc) : regs(A, A + B - 2).join(', ')} end`);
         break;
-      case 28:
+      case 28: {
+        // As 5.0: the limit and step made numbers where they are strings, and the index moved only to go round again.
         flush();
-        lines.push(`${R(A)} = ${R(A)} + ${R(A + 2)}`);
+        const [index, limit, by] = [R(A), R(A + 1), R(A + 2)];
+        lines.push(`${limit} = tonumber(${limit}) or error("\`for' limit must be a number")`);
+        lines.push(`${by} = tonumber(${by}) or error("\`for' step must be a number")`);
         lines.push(
-          `if (${R(A + 2)} > 0 and ${R(A)} <= ${R(A + 1)}) or (${R(A + 2)} <= 0 and ${R(A)} >= ${R(A + 1)}) then goto ${L(pc + 1 + argSBx(i))} end`
+          `if (${by} > 0 and ${index} + ${by} <= ${limit}) or (${by} <= 0 and ${index} + ${by} >= ${limit}) then ${index} = ${index} + ${by} goto ${L(pc + 1 + argSBx(i))} end`
         );
         break;
+      }
       case 29:
         flush();
         lines.push(`${names(A + 2, A + 2 + C).join(', ')} = ${R(A)}(${R(A + 1)}, ${R(A + 2)})`);
@@ -341,6 +499,8 @@ function translate(f, depth, ups) {
         break;
       }
       case 33:
+        flush();
+        for (const r of [...boxed].sort((a, b) => a - b)) if (r >= A) lines.push(`${V(r)} = { ${V(r)}[1] }`);
         break;
       case 34: {
         flush();
@@ -348,9 +508,11 @@ function translate(f, depth, ups) {
           captured = [];
         for (let u = 0; u < child.nups; u++) {
           const pi = code[pc + 1 + u];
-          captured.push(op(pi) === 0 ? R(argB(pi)) : ups[argB(pi)]);
+          captured.push(op(pi) === 0 ? V(argB(pi)) : ups[argB(pi)]);
         }
-        lines.push(`${R(A)} = ${translate(child, depth + 1, captured)}`);
+        const boxes = captured.map((_, u) => `u${depth + 1}_${u}`),
+          made = translate(child, depth + 1, boxes);
+        lines.push(`${R(A)} = ${boxes.length ? `(function(${boxes.join(', ')}) return ${made} end)(${captured.join(', ')})` : made}`);
         break;
       }
       default:
